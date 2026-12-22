@@ -11,7 +11,8 @@
 * A send now succeeds when at least one connected watch accepted it, instead of failing when any watch did not. The watches that failed are logged.
 * iOS: keep the chosen watch when iOS closed the app while Garmin Connect was open.
 * `deviceSelections` no longer repeats a selection that was made before anyone listened.
-* Android: `isReachable`, `initialize` and sends no longer wait forever. They end after 10 seconds per watch, 15 seconds and 75 seconds.
+* Android: `isReachable`, `initialize` and sends no longer wait forever. They end after 10 seconds per watch, 15 seconds and 60 seconds.
+* iOS: send to all watches at the same time, so that a send ends after 60 seconds instead of 60 seconds per watch.
 * Android: `initialize` can be called again after an error or a hot restart.
 * Android: `appStatus` no longer takes the answer to an older question.
 * Android: `isPaired` and sends report an error when Garmin Connect's service is down.

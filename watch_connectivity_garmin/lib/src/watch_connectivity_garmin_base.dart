@@ -125,9 +125,9 @@ class WatchConnectivityGarmin extends WatchConnectivityBase {
 
   /// Send [message] to all connected watches.
   ///
-  /// Completes when every watch has answered. Succeeds when at least one watch
-  /// accepted the message; the others are only logged. Throws a
-  /// [PlatformException] when none accepted it or none is connected.
+  /// Completes when every watch has answered, or after 60 seconds. Succeeds when
+  /// at least one watch accepted the message; the others are only logged. Throws
+  /// a [PlatformException] when none accepted it or none is connected.
   @override
   Future<void> sendMessage(Map<String, dynamic> message) =>
       super.sendMessage(message);

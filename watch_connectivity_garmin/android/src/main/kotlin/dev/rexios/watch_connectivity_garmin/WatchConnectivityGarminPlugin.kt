@@ -55,7 +55,7 @@ class WatchConnectivityGarminPlugin : FlutterPlugin, MethodCallHandler {
     private companion object {
         const val INITIALIZE_TIMEOUT_MILLIS = 15_000L
         const val APP_STATUS_TIMEOUT_MILLIS = 10_000L
-        const val SEND_TIMEOUT_MILLIS = 75_000L
+        const val SEND_TIMEOUT_MILLIS = 60_000L
 
         // The SDK is shared by every engine in the process. Only the plugin
         // that initialized it last may shut it down. Cleared on detach, so it

@@ -277,14 +277,22 @@ public class WatchConnectivityGarminPlugin: NSObject, FlutterPlugin, IQDeviceEve
       return
     }
 
-    var accepted = false
-    var errors = [String]()
-    for app in connectedApps {
-      let sendResult = await awaitFirstCallback(timeout: Self.sendMessageTimeout, fallback: IQSendMessageResult?.none) { done in
+    // The SDK queues messages per watch, so all watches can be sent to at the
+    // same time and share one time limit.
+    let answers = SendAnswers(count: connectedApps.count)
+    await awaitFirstCallback(timeout: Self.sendMessageTimeout, fallback: ()) { done in
+      for (index, app) in connectedApps.enumerated() {
         connectIQ.sendMessage(message, to: app, progress: { _, _ in }) { result in
-          done(result)
+          if answers.record(result, at: index) {
+            done(())
+          }
         }
       }
+    }
+
+    var accepted = false
+    var errors = [String]()
+    for (app, sendResult) in zip(connectedApps, answers.results) {
       if sendResult == .success {
         accepted = true
       } else {
@@ -358,6 +366,33 @@ final class ResumeOnce<T> {
     continuation = nil
     lock.unlock()
     pending?.resume(returning: value)
+  }
+}
+
+/// Collects each watch's first answer to one message; later ones are ignored. Thread-safe.
+final class SendAnswers: @unchecked Sendable {
+  private let lock = NSLock()
+  private var answers: [IQSendMessageResult?]
+
+  init(count: Int) {
+    answers = Array(repeating: nil, count: count)
+  }
+
+  /// In the order of the watches, nil for one that has not answered.
+  var results: [IQSendMessageResult?] {
+    lock.lock()
+    defer { lock.unlock() }
+    return answers
+  }
+
+  /// Returns whether every watch has now answered.
+  func record(_ result: IQSendMessageResult, at index: Int) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    if answers[index] == nil {
+      answers[index] = result
+    }
+    return !answers.contains { $0 == nil }
   }
 }
 
