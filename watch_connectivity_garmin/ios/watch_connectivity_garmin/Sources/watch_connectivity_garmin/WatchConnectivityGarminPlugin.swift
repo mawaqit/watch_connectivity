@@ -4,6 +4,7 @@ import UIKit
 
 public class WatchConnectivityGarminPlugin: NSObject, FlutterPlugin, IQDeviceEventDelegate, IQAppMessageDelegate {
   private static let deviceIdsKey = "watch_connectivity_garmin/deviceIds"
+  private static let deviceNamesKey = "watch_connectivity_garmin/deviceNames"
   private static let appStatusTimeout: TimeInterval = 10
   private static let sendMessageTimeout: TimeInterval = 60
 
@@ -16,12 +17,14 @@ public class WatchConnectivityGarminPlugin: NSObject, FlutterPlugin, IQDeviceEve
   var applicationId: String?
   var applicationIds = [String]()
   var urlScheme: String?
+  private let methodChannel: FlutterMethodChannel
 
-  init(messageChannel: FlutterEventChannel, applicationMessageChannel: FlutterEventChannel, deviceConnectionChannel: FlutterEventChannel, contextChannel: FlutterEventChannel) {
+  init(methodChannel: FlutterMethodChannel, messageChannel: FlutterEventChannel, applicationMessageChannel: FlutterEventChannel, deviceConnectionChannel: FlutterEventChannel, contextChannel: FlutterEventChannel) {
     messageChannel.setStreamHandler(messageHandler)
     applicationMessageChannel.setStreamHandler(applicationMessageHandler)
     deviceConnectionChannel.setStreamHandler(deviceConnectionHandler)
     contextChannel.setStreamHandler(contextHandler)
+    self.methodChannel = methodChannel
 
     super.init()
   }
@@ -32,7 +35,7 @@ public class WatchConnectivityGarminPlugin: NSObject, FlutterPlugin, IQDeviceEve
     let applicationMessageChannel = FlutterEventChannel(name: "watch_connectivity_garmin/application_messages", binaryMessenger: registrar.messenger())
     let deviceConnectionChannel = FlutterEventChannel(name: "watch_connectivity_garmin/device_connections", binaryMessenger: registrar.messenger())
     let contextChannel = FlutterEventChannel(name: "watch_connectivity_garmin/context", binaryMessenger: registrar.messenger())
-    let instance = WatchConnectivityGarminPlugin(messageChannel: messageChannel, applicationMessageChannel: applicationMessageChannel, deviceConnectionChannel: deviceConnectionChannel, contextChannel: contextChannel)
+    let instance = WatchConnectivityGarminPlugin(methodChannel: methodChannel, messageChannel: messageChannel, applicationMessageChannel: applicationMessageChannel, deviceConnectionChannel: deviceConnectionChannel, contextChannel: contextChannel)
     registrar.addMethodCallDelegate(instance, channel: methodChannel)
     registrar.addApplicationDelegate(instance)
   }
@@ -46,11 +49,17 @@ public class WatchConnectivityGarminPlugin: NSObject, FlutterPlugin, IQDeviceEve
       isPaired(result)
     case "isReachable":
       isReachable(result)
+    case "getDevices":
+      result(deviceMaps())
+    case "getAppStatus":
+      getAppStatus(call, result)
     // Methods
     case "initialize":
       initialize(call, result)
     case "showDeviceSelection":
       showDeviceSelection(result)
+    case "openGarminConnect":
+      openGarminConnect(result)
     case "sendMessage":
       sendMessage(call, result)
     case "sendMessageToApplication":
@@ -76,7 +85,14 @@ public class WatchConnectivityGarminPlugin: NSObject, FlutterPlugin, IQDeviceEve
     }
 
     defaults.set(devices!.map { $0.uuid.uuidString }, forKey: Self.deviceIdsKey)
+    // Only Garmin Connect's reply carries the names, so save them now
+    let names = devices!.map { device -> (String, String) in
+      let friendlyName = device.friendlyName ?? ""
+      return (device.uuid.uuidString, friendlyName.isEmpty ? device.modelName ?? "" : friendlyName)
+    }
+    defaults.set(Dictionary(names, uniquingKeysWith: { _, last in last }), forKey: Self.deviceNamesKey)
     registerForEvents()
+    methodChannel.invokeMethod("didSelectDevices", arguments: deviceMaps())
 
     return true
   }
@@ -86,6 +102,23 @@ public class WatchConnectivityGarminPlugin: NSObject, FlutterPlugin, IQDeviceEve
       guard let uuid = UUID(uuidString: $0) else { return nil }
       return IQDevice(id: uuid, modelName: "", friendlyName: "")
     } ?? []
+  }
+
+  private func deviceMaps() -> [[String: String]] {
+    let names = defaults.dictionary(forKey: Self.deviceNamesKey) as? [String: String] ?? [:]
+    return getCachedDevices().map { device in
+      let status: String
+      switch connectIQ.getDeviceStatus(device) {
+      case .connected:
+        status = "connected"
+      case .bluetoothNotReady:
+        status = "bluetoothNotReady"
+      default:
+        status = "notConnected"
+      }
+      let id = device.uuid.uuidString
+      return ["id": id, "name": names[id] ?? "", "status": status]
+    }
   }
 
   private func createApps(applicationId targetApplicationId: String? = nil) -> [IQApp] {
@@ -158,6 +191,45 @@ public class WatchConnectivityGarminPlugin: NSObject, FlutterPlugin, IQDeviceEve
     }
 
     result(false)
+  }
+
+  private func getAppStatus(_ call: FlutterMethodCall, _ result: @escaping FlutterResult) {
+    let args = call.arguments as! [String: Any]
+    guard let id = args["applicationId"] as? String, UUID(uuidString: id) != nil else {
+      result("unknown")
+      return
+    }
+
+    Task { @MainActor in await getAppStatusAsync(applicationId: id, result) }
+  }
+
+  @MainActor
+  private func getAppStatusAsync(applicationId targetApplicationId: String, _ result: FlutterResult) async {
+    let connectedApps = createApps(applicationId: targetApplicationId).filter { connectIQ.getDeviceStatus($0.device) == .connected }
+
+    var allAnswered = !connectedApps.isEmpty
+    for app in connectedApps {
+      let installed = await awaitFirstCallback(timeout: Self.appStatusTimeout, fallback: Bool?.none) { done in
+        connectIQ.getAppStatus(app) { status in
+          done(status?.isInstalled)
+        }
+      }
+      if installed == true {
+        result("installed")
+        return
+      }
+      if installed == nil {
+        allAnswered = false
+      }
+    }
+
+    result(allAnswered ? "notInstalled" : "unknown")
+  }
+
+  private func openGarminConnect(_ result: @escaping FlutterResult) {
+    UIApplication.shared.open(URL(string: "gcm-ciq://")!, options: [:]) { opened in
+      result(opened)
+    }
   }
 
   private func sendMessage(_ call: FlutterMethodCall, _ result: @escaping FlutterResult) {

@@ -21,6 +21,17 @@ Listen to `deviceConnectionStream` when cached data should be replayed after a
 Garmin device reconnects. It emits `true` for connected status changes and
 `false` for disconnected status changes.
 
+## Watch status
+
+`devices` lists the watches with their name and connection state.
+`appStatus(applicationId)` tells whether an application is installed on the
+connected watches; `unknown` means no watch is connected or one did not answer.
+`openGarminConnect()` opens Garmin Connect.
+
+On iOS, `deviceSelections` emits the chosen watches each time Garmin Connect
+returns from `showDeviceSelection()`. Watches chosen with an older version have
+an empty name until they are chosen again.
+
 ## NOTE
 
 By using this plugin, you accept the [ConnectIQ license agreement](https://developer.garmin.com/connect-iq/sdk/).

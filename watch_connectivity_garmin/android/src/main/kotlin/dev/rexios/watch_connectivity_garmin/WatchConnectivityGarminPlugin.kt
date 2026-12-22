@@ -1,6 +1,7 @@
 package dev.rexios.watch_connectivity_garmin
 
 import android.content.Context
+import android.content.Intent
 import android.util.Log
 import android.content.pm.PackageManager
 import android.os.Handler
@@ -18,7 +19,9 @@ import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.MethodChannel.MethodCallHandler
 import io.flutter.plugin.common.MethodChannel.Result
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
@@ -44,6 +47,19 @@ class WatchConnectivityGarminPlugin : FlutterPlugin, MethodCallHandler {
     private lateinit var primaryIqApp: IQApp
     private val iqApps = linkedMapOf<String, IQApp>()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val appInfoQueries = ConcurrentHashMap<String, AppInfoQuery>()
+
+    private class AppInfoQuery {
+        val latch = CountDownLatch(1)
+
+        @Volatile
+        var status = "unknown"
+
+        fun answer(status: String) {
+            this.status = status
+            latch.countDown()
+        }
+    }
 
     override fun onAttachedToEngine(flutterPluginBinding: FlutterPlugin.FlutterPluginBinding) {
         methodChannel = MethodChannel(flutterPluginBinding.binaryMessenger, "$channelName/methods")
@@ -86,11 +102,14 @@ class WatchConnectivityGarminPlugin : FlutterPlugin, MethodCallHandler {
             "isSupported" -> isSupported(result)
             "isPaired" -> isPaired(result)
             "isReachable" -> isReachable(result)
+            "getDevices" -> getDevices(result)
+            "getAppStatus" -> getAppStatus(call, result)
 
             // Methods
             "initialize" -> initialize(call, result)
             "sendMessage" -> sendMessage(call, result)
             "sendMessageToApplication" -> sendMessageToApplication(call, result)
+            "openGarminConnect" -> openGarminConnect(result)
 
             // Not implemented
             else -> result.notImplemented()
@@ -205,22 +224,43 @@ class WatchConnectivityGarminPlugin : FlutterPlugin, MethodCallHandler {
         }
     }
 
-    private fun getApplicationForDevice(device: IQDevice, iqApp: IQApp): IQApp? {
-        var installedApp: IQApp? = null
-        val latch = CountDownLatch(1)
-        connectIQ.getApplicationInfo(
-            iqApp.applicationId, device, object : IQApplicationInfoListener {
-                override fun onApplicationInfoReceived(app: IQApp?) {
-                    installedApp = app
-                    latch.countDown()
-                }
+    // The SDK keeps one listener per device and application, so a second
+    // request replaces the first one's listener. Requests in flight share a
+    // query so that one reply releases every waiter. Without a timeout this
+    // waits until the watch answers.
+    private fun queryAppStatus(
+        device: IQDevice,
+        iqApp: IQApp,
+        timeoutSeconds: Long? = null,
+    ): String {
+        val key = "${device.deviceIdentifier}/${iqApp.applicationId}"
+        // Picking the query and registering its listener must not interleave
+        // with another thread doing the same, or an answered query's listener
+        // could replace a newer one.
+        val query = synchronized(appInfoQueries) {
+            val query = appInfoQueries.getOrPut(key) { AppInfoQuery() }
+            fun answer(status: String) {
+                appInfoQueries.remove(key, query)
+                query.answer(status)
+            }
+            connectIQ.getApplicationInfo(
+                iqApp.applicationId, device, object : IQApplicationInfoListener {
+                    override fun onApplicationInfoReceived(app: IQApp?) {
+                        answer(if (app != null) "installed" else "unknown")
+                    }
 
-                override fun onApplicationNotInstalled(p0: String?) {
-                    latch.countDown()
-                }
-            })
-        latch.await()
-        return installedApp
+                    override fun onApplicationNotInstalled(p0: String?) {
+                        answer("notInstalled")
+                    }
+                })
+            query
+        }
+        if (timeoutSeconds == null) {
+            query.latch.await()
+        } else {
+            query.latch.await(timeoutSeconds, TimeUnit.SECONDS)
+        }
+        return query.status
     }
 
     private fun isSupported(result: Result) {
@@ -261,8 +301,7 @@ class WatchConnectivityGarminPlugin : FlutterPlugin, MethodCallHandler {
                     }
                 }
                 for (device in connectedDevices) {
-                    val installedApp = getApplicationForDevice(device, primaryIqApp)
-                    if (installedApp != null) {
+                    if (queryAppStatus(device, primaryIqApp) == "installed") {
                         result.success(true)
                         return@thread
                     }
@@ -274,6 +313,76 @@ class WatchConnectivityGarminPlugin : FlutterPlugin, MethodCallHandler {
         }
     }
 
+
+    private fun getDevices(result: Result) {
+        if (!ensureInitialized(result)) {
+            return
+        }
+        val devices = try {
+            (connectIQ.knownDevices ?: listOf()).map { device ->
+                val connected =
+                    connectIQ.getDeviceStatus(device) == IQDevice.IQDeviceStatus.CONNECTED
+                mapOf(
+                    "id" to device.deviceIdentifier.toString(),
+                    "name" to (device.friendlyName ?: ""),
+                    "status" to if (connected) "connected" else "notConnected",
+                )
+            }
+        } catch (e: Exception) {
+            result.error("Service unavailable", e.toString(), null)
+            return
+        }
+        result.success(devices)
+    }
+
+    private fun getAppStatus(call: MethodCall, result: Result) {
+        if (!ensureInitialized(result)) {
+            return
+        }
+        val applicationId = call.argument<String>("applicationId")!!
+        val iqApp = iqApps[applicationId] ?: IQApp(applicationId)
+        thread {
+            // An exception thrown on this thread would crash the app, e.g.
+            // when Garmin Connect's service is down.
+            val status = try {
+                connectedAppStatus(iqApp)
+            } catch (e: Exception) {
+                Log.w(logTag, "Unable to get Garmin app status", e)
+                "unknown"
+            }
+            mainHandler.post { result.success(status) }
+        }
+    }
+
+    private fun connectedAppStatus(iqApp: IQApp): String {
+        val devices = connectIQ.connectedDevices ?: listOf()
+        var allAnswered = devices.isNotEmpty()
+        for (device in devices) {
+            when (queryAppStatus(device, iqApp, timeoutSeconds = 10)) {
+                "installed" -> return "installed"
+                "unknown" -> allAnswered = false
+            }
+        }
+        return if (allAnswered) "notInstalled" else "unknown"
+    }
+
+    private fun openGarminConnect(result: Result) {
+        val intent = packageManager.getLaunchIntentForPackage(
+            "com.garmin.android.apps.connectmobile"
+        )
+        if (intent == null) {
+            result.success(false)
+            return
+        }
+        try {
+            context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (e: Exception) {
+            Log.w(logTag, "Unable to open Garmin Connect", e)
+            result.success(false)
+            return
+        }
+        result.success(true)
+    }
 
     private fun sendMessage(call: MethodCall, result: Result) {
         if (!ensureInitialized(result)) {

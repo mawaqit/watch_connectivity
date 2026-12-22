@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:meta/meta.dart';
 import 'package:watch_connectivity_garmin/watch_connectivity_garmin.dart';
@@ -35,6 +37,11 @@ class WatchConnectivityGarmin extends WatchConnectivityBase {
     'watch_connectivity_garmin/device_connections',
   );
 
+  // Static because every instance shares the method channel, which only keeps
+  // the most recently set handler.
+  static final _deviceSelectionController =
+      StreamController<List<GarminDevice>>.broadcast();
+
   @override
   Stream<Map<String, dynamic>> get contextStream =>
       throw UnsupportedError('Unsupported by Garmin watches');
@@ -58,6 +65,49 @@ class WatchConnectivityGarmin extends WatchConnectivityBase {
         'deviceConnections-${identityHashCode(this)}',
       )
       .map((event) => event as bool);
+
+  /// The devices returned by Garmin Connect after [showDeviceSelection].
+  ///
+  /// Emits on every reply, even when the same watch is chosen again.
+  ///
+  /// iOS only
+  Stream<List<GarminDevice>> get deviceSelections {
+    methodChannel.setMethodCallHandler((call) async {
+      if (call.method == 'didSelectDevices') {
+        _deviceSelectionController.add(_toDevices(call.arguments as List));
+      }
+    });
+    return _deviceSelectionController.stream;
+  }
+
+  /// The watches known to the Connect IQ SDK.
+  ///
+  /// On iOS these are the watches chosen with [showDeviceSelection]. A watch
+  /// chosen with an older version of this plugin has an empty name.
+  Future<List<GarminDevice>> get devices async {
+    final devices = await methodChannel.invokeListMethod<Map>('getDevices');
+    return _toDevices(devices ?? const []);
+  }
+
+  /// Whether [applicationId] is installed on the connected watches.
+  Future<GarminAppStatus> appStatus(String applicationId) async {
+    final status = await methodChannel.invokeMethod<String>('getAppStatus', {
+      'applicationId': applicationId,
+    });
+    return GarminAppStatus.values.asNameMap()[status] ??
+        GarminAppStatus.unknown;
+  }
+
+  /// Open the Garmin Connect app.
+  ///
+  /// Returns whether it was opened.
+  Future<bool> openGarminConnect() async {
+    final opened = await methodChannel.invokeMethod<bool>('openGarminConnect');
+    return opened ?? false;
+  }
+
+  List<GarminDevice> _toDevices(List<dynamic> devices) =>
+      devices.map((e) => GarminDevice.fromMap(e as Map)).toList();
 
   /// Initialize the platform SDK
   Future<void> initialize(GarminInitializationOptions options) {
