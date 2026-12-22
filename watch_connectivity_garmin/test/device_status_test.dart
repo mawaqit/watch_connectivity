@@ -22,16 +22,31 @@ void main() {
 
   tearDown(() {
     messenger.setMockMethodCallHandler(methodChannel, null);
+    methodChannel.setMethodCallHandler(null);
   });
 
-  Future<void> selectFromNative(List<Map<String, String>> devices) {
-    return messenger.handlePlatformMessage(
+  // Goes through the channel buffers, which keep a message that has no handler
+  // yet, like on a device.
+  Future<void> selectFromNative(List<Map<String, String>> devices) async {
+    ServicesBinding.instance.channelBuffers.push(
       methodChannel.name,
       methodChannel.codec.encodeMethodCall(
         MethodCall('didSelectDevices', devices),
       ),
       (_) {},
     );
+    await Future<void>.delayed(Duration.zero);
+  }
+
+  Future<WatchConnectivityGarmin> initializedWatch() async {
+    final watch = WatchConnectivityGarmin();
+    await watch.initialize(
+      const GarminInitializationOptions(
+        applicationId: 'primary',
+        urlScheme: 'test',
+      ),
+    );
+    return watch;
   }
 
   test('devices parses id, name and status', () async {
@@ -74,25 +89,61 @@ void main() {
 
   test('didSelectDevices emits the chosen devices every time', () async {
     final selections = <List<GarminDevice>>[];
-    final subscription =
-        WatchConnectivityGarmin().deviceSelections.listen(selections.add);
+    final watch = await initializedWatch();
+    final subscription = watch.deviceSelections.listen(selections.add);
     addTearDown(subscription.cancel);
-    const watch = {'id': 'a', 'name': 'fēnix 8', 'status': 'connected'};
+    const chosen = {'id': 'a', 'name': 'fēnix 8', 'status': 'connected'};
 
-    await selectFromNative([watch]);
-    await selectFromNative([watch]);
+    await selectFromNative([chosen]);
+    await selectFromNative([chosen]);
     await Future<void>.delayed(Duration.zero);
 
     expect(selections.map((devices) => devices.single.id), ['a', 'a']);
     expect(selections.first.single.name, 'fēnix 8');
   });
 
+  test('a selection made before anyone listens is not replayed', () async {
+    final watch = await initializedWatch();
+    await selectFromNative([
+      {'id': 'a', 'name': 'fēnix 8', 'status': 'connected'},
+    ]);
+
+    final selections = <List<GarminDevice>>[];
+    final subscription = watch.deviceSelections.listen(selections.add);
+    addTearDown(subscription.cancel);
+    await Future<void>.delayed(Duration.zero);
+
+    expect(selections, isEmpty);
+  });
+
+  test('selections arrive from the moment initialize is called', () async {
+    final selections = <List<GarminDevice>>[];
+    final watch = WatchConnectivityGarmin();
+    final subscription = watch.deviceSelections.listen(selections.add);
+    addTearDown(subscription.cancel);
+    messenger.setMockMethodCallHandler(methodChannel, (call) async {
+      await selectFromNative([
+        {'id': 'a', 'name': 'fēnix 8', 'status': 'connected'},
+      ]);
+      return null;
+    });
+
+    await watch.initialize(
+      const GarminInitializationOptions(
+        applicationId: 'primary',
+        urlScheme: 'test',
+      ),
+    );
+
+    expect(selections, hasLength(1));
+  });
+
   test('another instance does not take selections from a listener', () async {
     final selections = <List<GarminDevice>>[];
-    final subscription =
-        WatchConnectivityGarmin().deviceSelections.listen(selections.add);
+    final watch = await initializedWatch();
+    final subscription = watch.deviceSelections.listen(selections.add);
     addTearDown(subscription.cancel);
-    WatchConnectivityGarmin().deviceSelections;
+    (await initializedWatch()).deviceSelections;
 
     await selectFromNative([
       {'id': 'a', 'name': '', 'status': 'notConnected'},

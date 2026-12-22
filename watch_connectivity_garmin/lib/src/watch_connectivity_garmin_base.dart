@@ -68,19 +68,19 @@ class WatchConnectivityGarmin extends WatchConnectivityBase {
 
   /// The devices returned by Garmin Connect after [showDeviceSelection].
   ///
-  /// Emits on every reply, even when the same watch is chosen again.
+  /// Emits on every reply, even when the same watch is chosen again. A choice
+  /// made while nobody listens is not repeated later. The status can still be
+  /// [GarminDeviceStatus.notConnected] for a connected watch, so read [devices]
+  /// again for the current one.
   ///
   /// iOS only
-  Stream<List<GarminDevice>> get deviceSelections {
-    methodChannel.setMethodCallHandler((call) async {
-      if (call.method == 'didSelectDevices') {
-        _deviceSelectionController.add(_toDevices(call.arguments as List));
-      }
-    });
-    return _deviceSelectionController.stream;
-  }
+  Stream<List<GarminDevice>> get deviceSelections =>
+      _deviceSelectionController.stream;
 
   /// The watches known to the Connect IQ SDK.
+  ///
+  /// On Android this throws a [PlatformException] before [initialize] and when
+  /// Garmin Connect's service is down.
   ///
   /// On iOS these are the watches chosen with [showDeviceSelection]. A watch
   /// chosen with an older version of this plugin has an empty name.
@@ -90,6 +90,8 @@ class WatchConnectivityGarmin extends WatchConnectivityBase {
   }
 
   /// Whether [applicationId] is installed on the connected watches.
+  ///
+  /// On Android this throws a [PlatformException] before [initialize].
   Future<GarminAppStatus> appStatus(String applicationId) async {
     final status = await methodChannel.invokeMethod<String>('getAppStatus', {
       'applicationId': applicationId,
@@ -111,6 +113,13 @@ class WatchConnectivityGarmin extends WatchConnectivityBase {
 
   /// Initialize the platform SDK
   Future<void> initialize(GarminInitializationOptions options) {
+    // Set before the first selection can come. Without a handler Flutter keeps
+    // the message, and would deliver it late.
+    methodChannel.setMethodCallHandler((call) async {
+      if (call.method == 'didSelectDevices') {
+        _deviceSelectionController.add(_toDevices(call.arguments as List));
+      }
+    });
     return methodChannel.invokeMethod('initialize', options.toJson());
   }
 

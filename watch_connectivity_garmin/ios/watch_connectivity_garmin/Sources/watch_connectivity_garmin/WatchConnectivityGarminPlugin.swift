@@ -5,6 +5,9 @@ import UIKit
 public class WatchConnectivityGarminPlugin: NSObject, FlutterPlugin, IQDeviceEventDelegate, IQAppMessageDelegate {
   private static let deviceIdsKey = "watch_connectivity_garmin/deviceIds"
   private static let deviceNamesKey = "watch_connectivity_garmin/deviceNames"
+  private static let urlSchemeKey = "watch_connectivity_garmin/urlScheme"
+  /// Whether any engine in this process called initialize.
+  private static var isInitialized = false
   private static let appStatusTimeout: TimeInterval = 10
   private static let sendMessageTimeout: TimeInterval = 60
 
@@ -75,8 +78,15 @@ public class WatchConnectivityGarminPlugin: NSObject, FlutterPlugin, IQDeviceEve
     open url: URL,
     options: [UIApplication.OpenURLOptionsKey: Any] = [:]
   ) -> Bool {
-    guard url.scheme == urlScheme else {
+    // iOS can kill the app while Garmin Connect is open. The reply then starts
+    // the app and arrives before Dart calls initialize.
+    let isEarlyReply = urlScheme == nil && !Self.isInitialized
+    guard let expectedScheme = isEarlyReply ? defaults.string(forKey: Self.urlSchemeKey) : urlScheme,
+          url.scheme == expectedScheme else {
       return false
+    }
+    if isEarlyReply {
+      connectIQ.initialize(withUrlScheme: expectedScheme, uiOverrideDelegate: IQUIOverrideDelegateStub())
     }
 
     let devices = connectIQ.parseDeviceSelectionResponse(from: url) as? [IQDevice]
@@ -91,6 +101,10 @@ public class WatchConnectivityGarminPlugin: NSObject, FlutterPlugin, IQDeviceEve
       return (device.uuid.uuidString, friendlyName.isEmpty ? device.modelName ?? "" : friendlyName)
     }
     defaults.set(Dictionary(names, uniquingKeysWith: { _, last in last }), forKey: Self.deviceNamesKey)
+    if isEarlyReply {
+      // Registering starts Bluetooth. Dart's initialize does it.
+      return true
+    }
     registerForEvents()
     methodChannel.invokeMethod("didSelectDevices", arguments: deviceMaps())
 
@@ -148,6 +162,8 @@ public class WatchConnectivityGarminPlugin: NSObject, FlutterPlugin, IQDeviceEve
       applicationIds.append(id)
     }
     urlScheme = args["urlScheme"] as? String
+    defaults.set(urlScheme, forKey: Self.urlSchemeKey)
+    Self.isInitialized = true
 
     let autoUI = args["autoUI"] as? Bool ?? false
 
