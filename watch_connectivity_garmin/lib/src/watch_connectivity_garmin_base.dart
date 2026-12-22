@@ -123,7 +123,18 @@ class WatchConnectivityGarmin extends WatchConnectivityBase {
     return methodChannel.invokeMethod('initialize', options.toJson());
   }
 
+  /// Send [message] to all connected watches.
+  ///
+  /// Completes when every watch has answered. Succeeds when at least one watch
+  /// accepted the message; the others are only logged. Throws a
+  /// [PlatformException] when none accepted it or none is connected.
+  @override
+  Future<void> sendMessage(Map<String, dynamic> message) =>
+      super.sendMessage(message);
+
   /// Send [message] to a specific registered Connect IQ application.
+  ///
+  /// Succeeds and fails like [sendMessage].
   Future<void> sendMessageToApplication(
     String applicationId,
     Map<String, dynamic> message,

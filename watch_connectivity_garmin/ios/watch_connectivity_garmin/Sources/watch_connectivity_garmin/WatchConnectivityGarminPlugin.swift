@@ -277,6 +277,7 @@ public class WatchConnectivityGarminPlugin: NSObject, FlutterPlugin, IQDeviceEve
       return
     }
 
+    var accepted = false
     var errors = [String]()
     for app in connectedApps {
       let sendResult = await awaitFirstCallback(timeout: Self.sendMessageTimeout, fallback: IQSendMessageResult?.none) { done in
@@ -284,16 +285,17 @@ public class WatchConnectivityGarminPlugin: NSObject, FlutterPlugin, IQDeviceEve
           done(result)
         }
       }
-      if let sendResult {
-        if sendResult != .success {
-          errors.append("\(sendResult)")
-        }
+      if sendResult == .success {
+        accepted = true
       } else {
-        errors.append("timeout")
+        let error = sendResult.map { "\($0)" } ?? "timeout"
+        NSLog("WatchConnectivityGarmin: message not accepted by %@: %@", app.device.uuid.uuidString, error)
+        errors.append(error)
       }
     }
 
-    if errors.isEmpty {
+    // One watch without the app must not fail the send to the others
+    if accepted {
       result(nil)
     } else {
       result(FlutterError(code: "Error sending message", message: errors.joined(separator: ", "), details: nil))
