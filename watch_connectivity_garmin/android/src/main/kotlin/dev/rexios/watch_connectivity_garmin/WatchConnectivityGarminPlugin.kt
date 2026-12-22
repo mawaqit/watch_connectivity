@@ -6,6 +6,7 @@ import android.util.Log
 import android.content.pm.PackageManager
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import com.garmin.android.connectiq.ConnectIQ
 import com.garmin.android.connectiq.ConnectIQ.ConnectIQListener
 import com.garmin.android.connectiq.ConnectIQ.IQApplicationInfoListener
@@ -19,9 +20,8 @@ import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.MethodChannel.MethodCallHandler
 import io.flutter.plugin.common.MethodChannel.Result
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
@@ -47,18 +47,20 @@ class WatchConnectivityGarminPlugin : FlutterPlugin, MethodCallHandler {
     private lateinit var primaryIqApp: IQApp
     private val iqApps = linkedMapOf<String, IQApp>()
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val appInfoQueries = ConcurrentHashMap<String, AppInfoQuery>()
+    private val appStatusQueries = AppStatusQueries(SystemClock::elapsedRealtimeNanos)
 
-    private class AppInfoQuery {
-        val latch = CountDownLatch(1)
+    // One thread, so that messages reach Garmin Connect in the order sent
+    private lateinit var sendExecutor: ExecutorService
 
-        @Volatile
-        var status = "unknown"
+    private companion object {
+        const val INITIALIZE_TIMEOUT_MILLIS = 15_000L
+        const val APP_STATUS_TIMEOUT_MILLIS = 10_000L
+        const val SEND_TIMEOUT_MILLIS = 75_000L
 
-        fun answer(status: String) {
-            this.status = status
-            latch.countDown()
-        }
+        // The SDK is shared by every engine in the process. Only the plugin
+        // that initialized it last may shut it down. Cleared on detach, so it
+        // never keeps an engine alive. Used on the main thread only.
+        var lastInitialized: WatchConnectivityGarminPlugin? = null
     }
 
     override fun onAttachedToEngine(flutterPluginBinding: FlutterPlugin.FlutterPluginBinding) {
@@ -83,6 +85,7 @@ class WatchConnectivityGarminPlugin : FlutterPlugin, MethodCallHandler {
         context = flutterPluginBinding.applicationContext
 
         packageManager = context.packageManager
+        sendExecutor = Executors.newSingleThreadExecutor()
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
@@ -91,8 +94,20 @@ class WatchConnectivityGarminPlugin : FlutterPlugin, MethodCallHandler {
         applicationMessageChannel.setStreamHandler(null)
         deviceConnectionChannel.setStreamHandler(null)
         contextChannel.setStreamHandler(null)
-        if (::connectIQ.isInitialized) {
+        if (lastInitialized === this) {
+            lastInitialized = null
+            shutdownSdk()
+        }
+        appStatusQueries.releaseQueries()
+        sendExecutor.shutdown()
+    }
+
+    private fun shutdownSdk() {
+        try {
             connectIQ.shutdown(context)
+        } catch (e: Exception) {
+            // Also thrown when there is nothing to shut down
+            Log.d(logTag, "Garmin SDK was not shut down: $e")
         }
     }
 
@@ -130,48 +145,71 @@ class WatchConnectivityGarminPlugin : FlutterPlugin, MethodCallHandler {
         val connectTypeString = call.argument<String>("connectType")!!
         val connectType = IQConnectType.valueOf(connectTypeString)
         connectIQ = ConnectIQ.getInstance(context, connectType)
+        lastInitialized = this
+        // Otherwise the previous receiver stays registered, and Android doesn't
+        // report a service that is already bound, so onSdkReady never comes.
+        shutdownSdk()
         // The SDK calls onSdkReady each time it (re)binds to Garmin Connect's
         // service, e.g. after Garmin Connect restarts. A method call can only be
         // answered once, so reply on the first callback and ignore the rest.
         val replied = AtomicBoolean(false)
-        connectIQ.initialize(
-            context,
-            call.argument<Boolean>("autoUI")!!,
-            object : ConnectIQListener {
-                override fun onSdkReady() {
-                    // Register again on every reconnect: Garmin Connect's
-                    // restarted service no longer knows our app registrations.
-                    try {
-                        listenForMessages()
-                    } catch (e: Exception) {
-                        // The service can die again right after binding. The
-                        // SDK's exceptions are checked, so nothing above us
-                        // catches them and they would crash the app.
-                        if (replied.compareAndSet(false, true)) {
-                            result.error("Service unavailable", e.toString(), null)
-                        } else {
-                            Log.w(logTag, "Unable to listen for Garmin messages after reconnect", e)
+        // The SDK doesn't report a service that can't be bound. A later
+        // onSdkReady still registers the listeners.
+        mainHandler.postDelayed({
+            if (replied.compareAndSet(false, true)) {
+                result.error("Service unavailable", "Garmin Connect did not answer", null)
+            }
+        }, INITIALIZE_TIMEOUT_MILLIS)
+        // Flutter answers a call that throws, and the timeout would then answer
+        // it a second time.
+        try {
+            connectIQ.initialize(
+                context,
+                call.argument<Boolean>("autoUI")!!,
+                object : ConnectIQListener {
+                    override fun onSdkReady() {
+                        // Register again on every reconnect: Garmin Connect's
+                        // restarted service no longer knows our app registrations.
+                        try {
+                            listenForMessages()
+                        } catch (e: Exception) {
+                            // The service can die again right after binding. The
+                            // SDK's exceptions are checked, so nothing above us
+                            // catches them and they would crash the app.
+                            if (replied.compareAndSet(false, true)) {
+                                result.error("Service unavailable", e.toString(), null)
+                            } else {
+                                Log.w(logTag, "Unable to listen for Garmin messages after reconnect", e)
+                            }
+                            return
                         }
-                        return
+                        if (replied.compareAndSet(false, true)) {
+                            result.success(null)
+                        }
                     }
-                    if (replied.compareAndSet(false, true)) {
-                        result.success(null)
+
+                    override fun onInitializeError(status: IQSdkErrorStatus?) {
+                        if (replied.compareAndSet(false, true)) {
+                            result.error(status.toString(), "Unable to initialize Garmin SDK", null)
+                        }
                     }
-                }
 
-                override fun onInitializeError(status: IQSdkErrorStatus?) {
-                    if (replied.compareAndSet(false, true)) {
-                        result.error(status.toString(), "Unable to initialize Garmin SDK", null)
+                    override fun onSdkShutDown() {
+                        appStatusQueries.releaseQueries()
                     }
-                }
+                },
+            )
 
-                override fun onSdkShutDown() {}
-            },
-        )
-
-        if (connectType == IQConnectType.TETHERED) {
-            val adbPort = call.argument<Int>("adbPort")!!
-            connectIQ.adbPort = adbPort
+            if (connectType == IQConnectType.TETHERED) {
+                val adbPort = call.argument<Int>("adbPort")!!
+                connectIQ.adbPort = adbPort
+            }
+        } catch (e: Exception) {
+            if (replied.compareAndSet(false, true)) {
+                result.error("Service unavailable", e.toString(), null)
+            } else {
+                Log.w(logTag, "Unable to initialize Garmin SDK", e)
+            }
         }
     }
 
@@ -194,6 +232,8 @@ class WatchConnectivityGarminPlugin : FlutterPlugin, MethodCallHandler {
         if (status == IQDevice.IQDeviceStatus.CONNECTED) {
             registerForAppEvents(device)
         } else {
+            // The SDK drops its listeners for this device, so no answer comes
+            appStatusQueries.releaseQueries(device.deviceIdentifier)
             for (iqApp in iqApps.values) {
                 connectIQ.unregisterForApplicationEvents(device, iqApp)
             }
@@ -224,43 +264,17 @@ class WatchConnectivityGarminPlugin : FlutterPlugin, MethodCallHandler {
         }
     }
 
-    // The SDK keeps one listener per device and application, so a second
-    // request replaces the first one's listener. Requests in flight share a
-    // query so that one reply releases every waiter. Without a timeout this
-    // waits until the watch answers.
-    private fun queryAppStatus(
-        device: IQDevice,
-        iqApp: IQApp,
-        timeoutSeconds: Long? = null,
-    ): String {
-        val key = "${device.deviceIdentifier}/${iqApp.applicationId}"
-        // Picking the query and registering its listener must not interleave
-        // with another thread doing the same, or an answered query's listener
-        // could replace a newer one.
-        val query = synchronized(appInfoQueries) {
-            val query = appInfoQueries.getOrPut(key) { AppInfoQuery() }
-            fun answer(status: String) {
-                appInfoQueries.remove(key, query)
-                query.answer(status)
-            }
-            connectIQ.getApplicationInfo(
-                iqApp.applicationId, device, object : IQApplicationInfoListener {
-                    override fun onApplicationInfoReceived(app: IQApp?) {
-                        answer(if (app != null) "installed" else "unknown")
-                    }
+    private fun askAppStatus(device: IQDevice, iqApp: IQApp, answer: (String) -> Unit) {
+        connectIQ.getApplicationInfo(
+            iqApp.applicationId, device, object : IQApplicationInfoListener {
+                override fun onApplicationInfoReceived(app: IQApp?) {
+                    answer(if (app != null) "installed" else "unknown")
+                }
 
-                    override fun onApplicationNotInstalled(p0: String?) {
-                        answer("notInstalled")
-                    }
-                })
-            query
-        }
-        if (timeoutSeconds == null) {
-            query.latch.await()
-        } else {
-            query.latch.await(timeoutSeconds, TimeUnit.SECONDS)
-        }
-        return query.status
+                override fun onApplicationNotInstalled(p0: String?) {
+                    answer("notInstalled")
+                }
+            })
     }
 
     private fun isSupported(result: Result) {
@@ -274,7 +288,20 @@ class WatchConnectivityGarminPlugin : FlutterPlugin, MethodCallHandler {
         if (!ensureInitialized(result)) {
             return
         }
-        result.success(connectIQ.knownDevices?.isNotEmpty() ?: false)
+        replyFromBackground(result) { connectIQ.knownDevices?.isNotEmpty() ?: false }
+    }
+
+    // Asking Garmin Connect's service blocks, so it must not run on the main
+    // thread. The SDK throws when the service is down.
+    private fun replyFromBackground(result: Result, read: () -> Any?) {
+        thread {
+            try {
+                val value = read()
+                mainHandler.post { result.success(value) }
+            } catch (e: Exception) {
+                mainHandler.post { result.error("Service unavailable", e.toString(), null) }
+            }
+        }
     }
 
     private fun isReachable(result: Result) {
@@ -301,7 +328,12 @@ class WatchConnectivityGarminPlugin : FlutterPlugin, MethodCallHandler {
                     }
                 }
                 for (device in connectedDevices) {
-                    if (queryAppStatus(device, primaryIqApp) == "installed") {
+                    val status = appStatusQueries.recent(
+                        device.deviceIdentifier,
+                        primaryIqApp.applicationId,
+                        APP_STATUS_TIMEOUT_MILLIS,
+                    ) { answer -> askAppStatus(device, primaryIqApp, answer) }
+                    if (status == "installed") {
                         result.success(true)
                         return@thread
                     }
@@ -318,7 +350,7 @@ class WatchConnectivityGarminPlugin : FlutterPlugin, MethodCallHandler {
         if (!ensureInitialized(result)) {
             return
         }
-        val devices = try {
+        replyFromBackground(result) {
             (connectIQ.knownDevices ?: listOf()).map { device ->
                 val connected =
                     connectIQ.getDeviceStatus(device) == IQDevice.IQDeviceStatus.CONNECTED
@@ -328,11 +360,7 @@ class WatchConnectivityGarminPlugin : FlutterPlugin, MethodCallHandler {
                     "status" to if (connected) "connected" else "notConnected",
                 )
             }
-        } catch (e: Exception) {
-            result.error("Service unavailable", e.toString(), null)
-            return
         }
-        result.success(devices)
     }
 
     private fun getAppStatus(call: MethodCall, result: Result) {
@@ -341,11 +369,12 @@ class WatchConnectivityGarminPlugin : FlutterPlugin, MethodCallHandler {
         }
         val applicationId = call.argument<String>("applicationId")!!
         val iqApp = iqApps[applicationId] ?: IQApp(applicationId)
+        val calledAt = SystemClock.elapsedRealtimeNanos()
         thread {
             // An exception thrown on this thread would crash the app, e.g.
             // when Garmin Connect's service is down.
             val status = try {
-                connectedAppStatus(iqApp)
+                connectedAppStatus(iqApp, calledAt)
             } catch (e: Exception) {
                 Log.w(logTag, "Unable to get Garmin app status", e)
                 "unknown"
@@ -354,11 +383,17 @@ class WatchConnectivityGarminPlugin : FlutterPlugin, MethodCallHandler {
         }
     }
 
-    private fun connectedAppStatus(iqApp: IQApp): String {
+    private fun connectedAppStatus(iqApp: IQApp, calledAt: Long): String {
         val devices = connectIQ.connectedDevices ?: listOf()
         var allAnswered = devices.isNotEmpty()
         for (device in devices) {
-            when (queryAppStatus(device, iqApp, timeoutSeconds = 10)) {
+            val status = appStatusQueries.askedSince(
+                calledAt,
+                device.deviceIdentifier,
+                iqApp.applicationId,
+                APP_STATUS_TIMEOUT_MILLIS,
+            ) { answer -> askAppStatus(device, iqApp, answer) }
+            when (status) {
                 "installed" -> return "installed"
                 "unknown" -> allAnswered = false
             }
@@ -406,37 +441,58 @@ class WatchConnectivityGarminPlugin : FlutterPlugin, MethodCallHandler {
     }
 
     private fun sendMessage(iqApp: IQApp, message: Any?, result: Result) {
-        val devices = connectIQ.connectedDevices ?: listOf()
-        if (devices.isEmpty()) {
-            result.error("No connected devices", "No Garmin device is connected", null)
-            return
-        }
-
-        thread {
+        sendExecutor.execute {
             // An exception thrown on this thread would crash the app, e.g.
             // when Garmin Connect's service is down.
-            try {
-                val latch = CountDownLatch(devices.count())
-                val errors = mutableListOf<ConnectIQ.IQMessageStatus>()
-                for (device in devices) {
-                    connectIQ.sendMessage(device, iqApp, message) { _, _, status ->
-                        if (status != ConnectIQ.IQMessageStatus.SUCCESS) {
-                            errors.add(status)
-                        }
-
-                        latch.countDown()
-                    }
-                }
-
-                latch.await()
-                if (errors.isNotEmpty()) {
-                    result.error(errors.toString(), "Unable to send message", null)
-                } else {
-                    result.success(null)
-                }
+            val devices = try {
+                connectIQ.connectedDevices ?: listOf()
             } catch (e: Exception) {
-                result.error("Service unavailable", e.toString(), null)
+                mainHandler.post { result.error("Service unavailable", e.toString(), null) }
+                return@execute
             }
+            if (devices.isEmpty()) {
+                mainHandler.post {
+                    result.error("No connected devices", "No Garmin device is connected", null)
+                }
+                return@execute
+            }
+
+            val answers = SendAnswers(devices.map { it.deviceIdentifier }.toSet())
+            var exception: Exception? = null
+            for (device in devices) {
+                val deviceId = device.deviceIdentifier
+                try {
+                    connectIQ.sendMessage(device, iqApp, message) { _, _, status ->
+                        if (status == ConnectIQ.IQMessageStatus.SUCCESS) {
+                            answers.accepted(deviceId)
+                        } else {
+                            answers.failed(deviceId, status.toString())
+                        }
+                    }
+                } catch (e: Exception) {
+                    // Another device may still accept the message
+                    exception = e
+                    answers.failed(deviceId, e.toString())
+                }
+            }
+            // Waiting must not hold up the next message
+            thread { replyToSend(answers, exception, result) }
+        }
+    }
+
+    private fun replyToSend(answers: SendAnswers, exception: Exception?, result: Result) {
+        val outcome = answers.await(SEND_TIMEOUT_MILLIS)
+        if (outcome.failures.isNotEmpty()) {
+            Log.w(logTag, "Message not accepted by Garmin devices: ${outcome.failures}")
+        }
+        if (outcome.accepted) {
+            result.success(null)
+        } else if (exception != null) {
+            result.error("Service unavailable", exception.toString(), null)
+        } else {
+            result.error(
+                outcome.failures.values.toList().toString(), "Unable to send message", null
+            )
         }
     }
 
