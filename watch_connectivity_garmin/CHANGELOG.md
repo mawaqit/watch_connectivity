@@ -14,7 +14,7 @@
 * Android: `isReachable`, `initialize` and sends no longer wait forever. They end after 10 seconds per watch, 15 seconds and 60 seconds.
 * iOS: send to all watches at the same time, so that a send ends after 60 seconds instead of 60 seconds per watch.
 * Android: `initialize` can be called again after an error or a hot restart.
-* Android: `appStatus` no longer takes the answer to an older question.
+* Android: `appStatus` first waits a moment for an older question to be answered, before it asks its own.
 * Android: `isPaired` and sends report an error when Garmin Connect's service is down.
 * Android: read the watches off the main thread, and send messages in the order they were made.
 * Android: closing one Flutter engine no longer shuts down the SDK another engine started.
