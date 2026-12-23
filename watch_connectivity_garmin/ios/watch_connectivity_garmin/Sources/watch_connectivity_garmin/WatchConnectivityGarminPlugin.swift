@@ -4,6 +4,10 @@ import UIKit
 
 public class WatchConnectivityGarminPlugin: NSObject, FlutterPlugin, IQDeviceEventDelegate, IQAppMessageDelegate {
   private static let deviceIdsKey = "watch_connectivity_garmin/deviceIds"
+  private static let deviceNamesKey = "watch_connectivity_garmin/deviceNames"
+  private static let urlSchemeKey = "watch_connectivity_garmin/urlScheme"
+  /// Whether any engine in this process called initialize.
+  private static var isInitialized = false
   private static let appStatusTimeout: TimeInterval = 10
   private static let sendMessageTimeout: TimeInterval = 60
 
@@ -16,12 +20,14 @@ public class WatchConnectivityGarminPlugin: NSObject, FlutterPlugin, IQDeviceEve
   var applicationId: String?
   var applicationIds = [String]()
   var urlScheme: String?
+  private let methodChannel: FlutterMethodChannel
 
-  init(messageChannel: FlutterEventChannel, applicationMessageChannel: FlutterEventChannel, deviceConnectionChannel: FlutterEventChannel, contextChannel: FlutterEventChannel) {
+  init(methodChannel: FlutterMethodChannel, messageChannel: FlutterEventChannel, applicationMessageChannel: FlutterEventChannel, deviceConnectionChannel: FlutterEventChannel, contextChannel: FlutterEventChannel) {
     messageChannel.setStreamHandler(messageHandler)
     applicationMessageChannel.setStreamHandler(applicationMessageHandler)
     deviceConnectionChannel.setStreamHandler(deviceConnectionHandler)
     contextChannel.setStreamHandler(contextHandler)
+    self.methodChannel = methodChannel
 
     super.init()
   }
@@ -32,7 +38,7 @@ public class WatchConnectivityGarminPlugin: NSObject, FlutterPlugin, IQDeviceEve
     let applicationMessageChannel = FlutterEventChannel(name: "watch_connectivity_garmin/application_messages", binaryMessenger: registrar.messenger())
     let deviceConnectionChannel = FlutterEventChannel(name: "watch_connectivity_garmin/device_connections", binaryMessenger: registrar.messenger())
     let contextChannel = FlutterEventChannel(name: "watch_connectivity_garmin/context", binaryMessenger: registrar.messenger())
-    let instance = WatchConnectivityGarminPlugin(messageChannel: messageChannel, applicationMessageChannel: applicationMessageChannel, deviceConnectionChannel: deviceConnectionChannel, contextChannel: contextChannel)
+    let instance = WatchConnectivityGarminPlugin(methodChannel: methodChannel, messageChannel: messageChannel, applicationMessageChannel: applicationMessageChannel, deviceConnectionChannel: deviceConnectionChannel, contextChannel: contextChannel)
     registrar.addMethodCallDelegate(instance, channel: methodChannel)
     registrar.addApplicationDelegate(instance)
   }
@@ -46,11 +52,17 @@ public class WatchConnectivityGarminPlugin: NSObject, FlutterPlugin, IQDeviceEve
       isPaired(result)
     case "isReachable":
       isReachable(result)
+    case "getDevices":
+      result(deviceMaps())
+    case "getAppStatus":
+      getAppStatus(call, result)
     // Methods
     case "initialize":
       initialize(call, result)
     case "showDeviceSelection":
       showDeviceSelection(result)
+    case "openGarminConnect":
+      openGarminConnect(result)
     case "sendMessage":
       sendMessage(call, result)
     case "sendMessageToApplication":
@@ -66,8 +78,15 @@ public class WatchConnectivityGarminPlugin: NSObject, FlutterPlugin, IQDeviceEve
     open url: URL,
     options: [UIApplication.OpenURLOptionsKey: Any] = [:]
   ) -> Bool {
-    guard url.scheme == urlScheme else {
+    // iOS can kill the app while Garmin Connect is open. The reply then starts
+    // the app and arrives before Dart calls initialize.
+    let isEarlyReply = urlScheme == nil && !Self.isInitialized
+    guard let expectedScheme = isEarlyReply ? defaults.string(forKey: Self.urlSchemeKey) : urlScheme,
+          url.scheme == expectedScheme else {
       return false
+    }
+    if isEarlyReply {
+      connectIQ.initialize(withUrlScheme: expectedScheme, uiOverrideDelegate: IQUIOverrideDelegateStub())
     }
 
     let devices = connectIQ.parseDeviceSelectionResponse(from: url) as? [IQDevice]
@@ -76,7 +95,18 @@ public class WatchConnectivityGarminPlugin: NSObject, FlutterPlugin, IQDeviceEve
     }
 
     defaults.set(devices!.map { $0.uuid.uuidString }, forKey: Self.deviceIdsKey)
+    // Only Garmin Connect's reply carries the names, so save them now
+    let names = devices!.map { device -> (String, String) in
+      let friendlyName = device.friendlyName ?? ""
+      return (device.uuid.uuidString, friendlyName.isEmpty ? device.modelName ?? "" : friendlyName)
+    }
+    defaults.set(Dictionary(names, uniquingKeysWith: { _, last in last }), forKey: Self.deviceNamesKey)
+    if isEarlyReply {
+      // Registering starts Bluetooth. Dart's initialize does it.
+      return true
+    }
     registerForEvents()
+    methodChannel.invokeMethod("didSelectDevices", arguments: deviceMaps())
 
     return true
   }
@@ -86,6 +116,23 @@ public class WatchConnectivityGarminPlugin: NSObject, FlutterPlugin, IQDeviceEve
       guard let uuid = UUID(uuidString: $0) else { return nil }
       return IQDevice(id: uuid, modelName: "", friendlyName: "")
     } ?? []
+  }
+
+  private func deviceMaps() -> [[String: String]] {
+    let names = defaults.dictionary(forKey: Self.deviceNamesKey) as? [String: String] ?? [:]
+    return getCachedDevices().map { device in
+      let status: String
+      switch connectIQ.getDeviceStatus(device) {
+      case .connected:
+        status = "connected"
+      case .bluetoothNotReady:
+        status = "bluetoothNotReady"
+      default:
+        status = "notConnected"
+      }
+      let id = device.uuid.uuidString
+      return ["id": id, "name": names[id] ?? "", "status": status]
+    }
   }
 
   private func createApps(applicationId targetApplicationId: String? = nil) -> [IQApp] {
@@ -115,6 +162,8 @@ public class WatchConnectivityGarminPlugin: NSObject, FlutterPlugin, IQDeviceEve
       applicationIds.append(id)
     }
     urlScheme = args["urlScheme"] as? String
+    defaults.set(urlScheme, forKey: Self.urlSchemeKey)
+    Self.isInitialized = true
 
     let autoUI = args["autoUI"] as? Bool ?? false
 
@@ -160,6 +209,45 @@ public class WatchConnectivityGarminPlugin: NSObject, FlutterPlugin, IQDeviceEve
     result(false)
   }
 
+  private func getAppStatus(_ call: FlutterMethodCall, _ result: @escaping FlutterResult) {
+    let args = call.arguments as! [String: Any]
+    guard let id = args["applicationId"] as? String, UUID(uuidString: id) != nil else {
+      result("unknown")
+      return
+    }
+
+    Task { @MainActor in await getAppStatusAsync(applicationId: id, result) }
+  }
+
+  @MainActor
+  private func getAppStatusAsync(applicationId targetApplicationId: String, _ result: FlutterResult) async {
+    let connectedApps = createApps(applicationId: targetApplicationId).filter { connectIQ.getDeviceStatus($0.device) == .connected }
+
+    var allAnswered = !connectedApps.isEmpty
+    for app in connectedApps {
+      let installed = await awaitFirstCallback(timeout: Self.appStatusTimeout, fallback: Bool?.none) { done in
+        connectIQ.getAppStatus(app) { status in
+          done(status?.isInstalled)
+        }
+      }
+      if installed == true {
+        result("installed")
+        return
+      }
+      if installed == nil {
+        allAnswered = false
+      }
+    }
+
+    result(allAnswered ? "notInstalled" : "unknown")
+  }
+
+  private func openGarminConnect(_ result: @escaping FlutterResult) {
+    UIApplication.shared.open(URL(string: "gcm-ciq://")!, options: [:]) { opened in
+      result(opened)
+    }
+  }
+
   private func sendMessage(_ call: FlutterMethodCall, _ result: @escaping FlutterResult) {
     Task { @MainActor in await sendMessageAsync(applicationId: applicationId, message: call.arguments, result) }
   }
@@ -189,23 +277,33 @@ public class WatchConnectivityGarminPlugin: NSObject, FlutterPlugin, IQDeviceEve
       return
     }
 
-    var errors = [String]()
-    for app in connectedApps {
-      let sendResult = await awaitFirstCallback(timeout: Self.sendMessageTimeout, fallback: IQSendMessageResult?.none) { done in
+    // The SDK queues messages per watch, so all watches can be sent to at the
+    // same time and share one time limit.
+    let answers = SendAnswers(count: connectedApps.count)
+    await awaitFirstCallback(timeout: Self.sendMessageTimeout, fallback: ()) { done in
+      for (index, app) in connectedApps.enumerated() {
         connectIQ.sendMessage(message, to: app, progress: { _, _ in }) { result in
-          done(result)
+          if answers.record(result, at: index) {
+            done(())
+          }
         }
-      }
-      if let sendResult {
-        if sendResult != .success {
-          errors.append("\(sendResult)")
-        }
-      } else {
-        errors.append("timeout")
       }
     }
 
-    if errors.isEmpty {
+    var accepted = false
+    var errors = [String]()
+    for (app, sendResult) in zip(connectedApps, answers.results) {
+      if sendResult == .success {
+        accepted = true
+      } else {
+        let error = sendResult.map { "\($0)" } ?? "timeout"
+        NSLog("WatchConnectivityGarmin: message not accepted by %@: %@", app.device.uuid.uuidString, error)
+        errors.append(error)
+      }
+    }
+
+    // One watch without the app must not fail the send to the others
+    if accepted {
       result(nil)
     } else {
       result(FlutterError(code: "Error sending message", message: errors.joined(separator: ", "), details: nil))
@@ -268,6 +366,33 @@ final class ResumeOnce<T> {
     continuation = nil
     lock.unlock()
     pending?.resume(returning: value)
+  }
+}
+
+/// Collects each watch's first answer to one message; later ones are ignored. Thread-safe.
+final class SendAnswers: @unchecked Sendable {
+  private let lock = NSLock()
+  private var answers: [IQSendMessageResult?]
+
+  init(count: Int) {
+    answers = Array(repeating: nil, count: count)
+  }
+
+  /// In the order of the watches, nil for one that has not answered.
+  var results: [IQSendMessageResult?] {
+    lock.lock()
+    defer { lock.unlock() }
+    return answers
+  }
+
+  /// Returns whether every watch has now answered.
+  func record(_ result: IQSendMessageResult, at index: Int) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    if answers[index] == nil {
+      answers[index] = result
+    }
+    return !answers.contains { $0 == nil }
   }
 }
 

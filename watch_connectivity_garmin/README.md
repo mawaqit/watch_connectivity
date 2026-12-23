@@ -17,9 +17,28 @@ await watch.initialize(const GarminInitializationOptions(
 `sendMessageToApplication()` for a specific target and
 `applicationMessageStream` when the source application ID is required.
 
+A send succeeds when at least one connected watch accepted the message. It
+throws when none did, or when no watch is connected.
+
 Listen to `deviceConnectionStream` when cached data should be replayed after a
 Garmin device reconnects. It emits `true` for connected status changes and
 `false` for disconnected status changes.
+
+## Watch status
+
+`devices` lists the watches with their name and connection state.
+`appStatus(applicationId)` tells whether an application is installed on the
+connected watches; `unknown` means no watch is connected or one did not answer.
+`openGarminConnect()` opens Garmin Connect.
+
+Before `initialize`, `devices` and `appStatus` throw a `PlatformException` on
+Android. `devices` also throws there when Garmin Connect's service is down. iOS
+returns the saved watches and `unknown` instead.
+
+On iOS, `deviceSelections` emits the chosen watches each time Garmin Connect
+returns from `showDeviceSelection()`. Watches chosen with an older version have
+an empty name until they are chosen again. The status in this event can still
+read `notConnected` for a connected watch, so read `devices` again.
 
 ## NOTE
 
